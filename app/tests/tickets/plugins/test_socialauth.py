@@ -1,13 +1,19 @@
 import re
+from unittest.mock import MagicMock
 from urllib.parse import parse_qs, urlparse
 
 import pytest
+from allauth.account.models import EmailAddress
+from allauth.socialaccount.models import SocialLogin
 from django.http import HttpResponseRedirect
+from django.test import RequestFactory
 from django.urls import reverse
 
 from eventyay.base.models import User
 from eventyay.base.settings import GlobalSettingsObject
+from eventyay.plugins.socialauth.adapter import CustomSocialAccountAdapter
 from eventyay.plugins.socialauth.views import OAuthReturnView
+
 
 
 @pytest.fixture
@@ -116,3 +122,126 @@ def test_oauth_return_keeps_long_session_for_oauth2_handoff(client, monkeypatch)
     parsed_redirect = urlparse(response['Location'])
     assert parsed_redirect.path == '/oauth/authorize/'
     assert parse_qs(parsed_redirect.query) == {key: [value] for key, value in oauth2_params.items()}
+
+
+# --- Tests for pre_social_login auto-connect (Issue #3351) ---
+
+
+def _make_sociallogin(email=None, is_existing=False):
+    """Create a minimal SocialLogin for testing pre_social_login."""
+    sociallogin = MagicMock(spec=SocialLogin)
+    sociallogin.is_existing = is_existing
+    if email:
+        email_obj = MagicMock()
+        email_obj.email = email
+        sociallogin.email_addresses = [email_obj]
+    else:
+        sociallogin.email_addresses = []
+    return sociallogin
+
+
+@pytest.mark.django_db
+def test_pre_social_login_connects_existing_user():
+    """When an existing user logs in via OAuth, the social account should
+    be connected to the existing user instead of sending 'Account Already Exists'."""
+    existing_user = User.objects.create_user('test@example.com', 'password123')
+    sociallogin = _make_sociallogin(email='test@example.com')
+
+    adapter = CustomSocialAccountAdapter.__new__(CustomSocialAccountAdapter)
+    request = RequestFactory().get('/')
+
+    adapter.pre_social_login(request, sociallogin)
+
+    # The social login should have been connected to the existing user.
+    sociallogin.connect.assert_called_once_with(request, existing_user)
+
+
+@pytest.mark.django_db
+def test_pre_social_login_creates_email_address_record():
+    """pre_social_login should create a verified EmailAddress record for existing
+    users who registered through the custom flow (which does not create one)."""
+    existing_user = User.objects.create_user('test@example.com', 'password123')
+    assert not EmailAddress.objects.filter(user=existing_user).exists()
+
+    sociallogin = _make_sociallogin(email='test@example.com')
+    adapter = CustomSocialAccountAdapter.__new__(CustomSocialAccountAdapter)
+    request = RequestFactory().get('/')
+
+    adapter.pre_social_login(request, sociallogin)
+
+    email_record = EmailAddress.objects.get(user=existing_user)
+    assert email_record.verified is True
+    assert email_record.primary is True
+
+
+@pytest.mark.django_db
+def test_pre_social_login_preserves_existing_email_address():
+    """If the user already has an EmailAddress record, pre_social_login should
+    not create a duplicate."""
+    existing_user = User.objects.create_user('test@example.com', 'password123')
+    EmailAddress.objects.create(
+        user=existing_user, email='test@example.com', verified=True, primary=True
+    )
+
+    sociallogin = _make_sociallogin(email='test@example.com')
+    adapter = CustomSocialAccountAdapter.__new__(CustomSocialAccountAdapter)
+    request = RequestFactory().get('/')
+
+    adapter.pre_social_login(request, sociallogin)
+
+    assert EmailAddress.objects.filter(user=existing_user).count() == 1
+    sociallogin.connect.assert_called_once()
+
+
+@pytest.mark.django_db
+def test_pre_social_login_skips_new_user():
+    """When no user exists with the email, pre_social_login should do nothing
+    and let allauth create a new account normally."""
+    sociallogin = _make_sociallogin(email='newuser@example.com')
+    adapter = CustomSocialAccountAdapter.__new__(CustomSocialAccountAdapter)
+    request = RequestFactory().get('/')
+
+    adapter.pre_social_login(request, sociallogin)
+
+    sociallogin.connect.assert_not_called()
+
+
+@pytest.mark.django_db
+def test_pre_social_login_skips_already_connected():
+    """If the social account is already connected (is_existing=True),
+    pre_social_login should not attempt to re-connect."""
+    sociallogin = _make_sociallogin(email='test@example.com', is_existing=True)
+    adapter = CustomSocialAccountAdapter.__new__(CustomSocialAccountAdapter)
+    request = RequestFactory().get('/')
+
+    adapter.pre_social_login(request, sociallogin)
+
+    sociallogin.connect.assert_not_called()
+
+
+@pytest.mark.django_db
+def test_pre_social_login_skips_no_email():
+    """If the social login provides no email, pre_social_login should
+    do nothing and not raise."""
+    sociallogin = _make_sociallogin(email=None)
+    adapter = CustomSocialAccountAdapter.__new__(CustomSocialAccountAdapter)
+    request = RequestFactory().get('/')
+
+    adapter.pre_social_login(request, sociallogin)
+
+    sociallogin.connect.assert_not_called()
+
+
+@pytest.mark.django_db
+def test_pre_social_login_case_insensitive_email():
+    """Email matching should be case-insensitive."""
+    existing_user = User.objects.create_user('test@example.com', 'password123')
+    sociallogin = _make_sociallogin(email='Test@Example.COM')
+
+    adapter = CustomSocialAccountAdapter.__new__(CustomSocialAccountAdapter)
+    request = RequestFactory().get('/')
+
+    adapter.pre_social_login(request, sociallogin)
+
+    sociallogin.connect.assert_called_once_with(request, existing_user)
+
